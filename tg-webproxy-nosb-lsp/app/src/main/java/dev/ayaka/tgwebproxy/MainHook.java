@@ -54,7 +54,7 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static final AtomicLong LAST_BUDGET_LOG_MS = new AtomicLong(0L);
     private static final AtomicBoolean BUDGET_ERROR_LOGGED = new AtomicBoolean(false);
     private static final int TURRIT_BOOST_BUDGET_BYTES = 16 * 1024 * 1024;
-    private static final int TURRIT_BOOST_MAX_REQUESTS_CAP = 256;
+    private static final int TURRIT_BOOST_MAX_REQUESTS_CAP = 64;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -488,18 +488,16 @@ public final class MainHook implements IXposedHookLoadPackage {
 
     /**
      * Layer 6 (Turrit compatibility fix, update-resilient):
-     * Turrit's FileLoadOperation.updateParams() honors MessagesController.downloadPremiumLevel (>1)
-     * for 3x/real-speed mode (512 KiB chunks, 8 requests), but upstream-merged
-     * FileLoadOperation.updateDownloadByteBudget() immediately overwrites downloadConnectionsCount=2
-     * and byteBudget=2 MiB whenever UserConfig.isPremium() is false, capping cross-ocean throughput
-     * at ~2 MB/s and making 3x identical to 1x.
+     * Hooks public FileLoadOperation.startDownloadRequest (too large & public to be ART-inlined)
+     * in beforeHookedMethod so it covers:
+     * - normal files (where updateDownloadByteBudget overwrites 3x back to 2 conns / 2 MiB),
+     * - video streaming / killswitch=true (where useDownloadByteBudget is false and conns stays 2).
      *
      * Update safety guarantees:
      * - Uses only unobfuscated upstream Telegram class/field/method names with *IfExists checks.
-     * - Automatically skips on official Telegram (no downloadPremiumLevel field) or if a future
-     *   Turrit release removes/renames updateDownloadByteBudget.
-     * - Monotonic lift only (never lowers values), so if Turrit fixes this bug itself or the
-     *   account is Premium, this hook naturally becomes a no-op.
+     * - Skips cleanly on official Telegram (no downloadPremiumLevel field) or future refactors.
+     * - Monotonic lift only (never lowers values), so if Turrit fixes this itself or the account
+     *   is Premium, this hook naturally becomes a no-op.
      */
     private static void hookTurritDownloadBudget(final String pkg, ClassLoader classLoader) {
         try {
@@ -520,10 +518,6 @@ public final class MainHook implements IXposedHookLoadPackage {
 
             final Method mcGetInstance =
                     XposedHelpers.findMethodExactIfExists(mcCls, "getInstance", int.class);
-            final Method updateBudgetMethod =
-                    XposedHelpers.findMethodExactIfExists(floCls, "updateDownloadByteBudget");
-            final Field useBudgetField =
-                    XposedHelpers.findFieldIfExists(floCls, "useDownloadByteBudget");
             final Field accountField =
                     XposedHelpers.findFieldIfExists(floCls, "currentAccount");
             final Field chunkSizeField =
@@ -533,41 +527,43 @@ public final class MainHook implements IXposedHookLoadPackage {
             final Field maxReqsField =
                     XposedHelpers.findFieldIfExists(floCls, "currentMaxDownloadRequests");
 
-            if (mcGetInstance == null || updateBudgetMethod == null
-                    || useBudgetField == null || accountField == null
+            if (mcGetInstance == null || accountField == null
                     || chunkSizeField == null || connsField == null || maxReqsField == null) {
-                XposedBridge.log(TAG + " turrit download budget hook skipped in " + pkg
+                XposedBridge.log(TAG + " turrit download hook skipped in " + pkg
                         + " (layout changed)");
                 return;
             }
-            useBudgetField.setAccessible(true);
             accountField.setAccessible(true);
             chunkSizeField.setAccessible(true);
             connsField.setAccessible(true);
             maxReqsField.setAccessible(true);
 
-            Field selectedAccTmp = null;
-            try {
-                Class<?> ucCls = XposedHelpers.findClassIfExists(
-                        "org.telegram.messenger.UserConfig", classLoader);
-                if (ucCls != null) {
-                    selectedAccTmp = XposedHelpers.findFieldIfExists(ucCls, "selectedAccount");
-                    if (selectedAccTmp != null) {
-                        selectedAccTmp.setAccessible(true);
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            final Field selectedAccountField = selectedAccTmp;
+            // Optional fields for richer telemetry and safe guards across versions
+            final Field useBudgetField = findAccessibleField(floCls, "useDownloadByteBudget");
+            final Field isStreamField = findAccessibleField(floCls, "isStream");
+            final Field isPreloadField = findAccessibleField(floCls, "isPreloadVideoOperation");
+            final Field preloadPrefixField = findAccessibleField(floCls, "preloadPrefixSize");
+            final Field totalBytesField = findAccessibleField(floCls, "totalBytesCount");
+            final Field killswitchField = findAccessibleField(mcCls, "downloadImprovementKillswitch");
+
+            Class<?> ucCls = XposedHelpers.findClassIfExists(
+                    "org.telegram.messenger.UserConfig", classLoader);
+            final Field selectedAccountField =
+                    ucCls != null ? findAccessibleField(ucCls, "selectedAccount") : null;
+            final Method ucGetInstance = ucCls != null
+                    ? XposedHelpers.findMethodExactIfExists(ucCls, "getInstance", int.class)
+                    : null;
+            final Method ucIsPremium = ucCls != null
+                    ? XposedHelpers.findMethodExactIfExists(ucCls, "isPremium")
+                    : null;
 
             int nativeMaxConns = 8;
             try {
                 Class<?> cmCls = XposedHelpers.findClassIfExists(
                         "org.telegram.tgnet.ConnectionsManager", classLoader);
                 if (cmCls != null) {
-                    Field f = XposedHelpers.findFieldIfExists(cmCls, "DownloadConnectionsCount");
+                    Field f = findAccessibleField(cmCls, "DownloadConnectionsCount");
                     if (f != null) {
-                        f.setAccessible(true);
                         int v = f.getInt(null);
                         if (v >= 2 && v <= 16) {
                             nativeMaxConns = Math.min(v, 8);
@@ -578,73 +574,96 @@ public final class MainHook implements IXposedHookLoadPackage {
             }
             final int targetConnections = nativeMaxConns;
 
-            XposedBridge.hookMethod(updateBudgetMethod, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        Object flo = param.thisObject;
-                        if (flo == null || !useBudgetField.getBoolean(flo)) {
-                            return;
-                        }
-                        int account = accountField.getInt(flo);
-                        int level = readDownloadLevel(mcGetInstance, premiumLevelField, account);
-                        if (level <= 1 && selectedAccountField != null) {
-                            int sel = selectedAccountField.getInt(null);
-                            if (sel != account) {
-                                level = Math.max(level,
-                                        readDownloadLevel(mcGetInstance, premiumLevelField, sel));
-                            }
-                        }
-                        if (level <= 1) {
-                            return;
-                        }
+            Set<XC_MethodHook.Unhook> hooked = XposedBridge.hookAllMethods(
+                    floCls,
+                    "startDownloadRequest",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object flo = param.thisObject;
+                                if (flo == null) {
+                                    return;
+                                }
+                                int account = accountField.getInt(flo);
+                                int level = readDownloadLevel(mcGetInstance, premiumLevelField, account);
+                                if (level <= 1 && selectedAccountField != null) {
+                                    int sel = selectedAccountField.getInt(null);
+                                    if (sel != account) {
+                                        level = Math.max(level,
+                                                readDownloadLevel(mcGetInstance, premiumLevelField, sel));
+                                    }
+                                }
 
-                        int chunkSize = chunkSizeField.getInt(flo);
-                        if (chunkSize <= 0) {
-                            return;
-                        }
-                        int curConns = connsField.getInt(flo);
-                        int curMaxReqs = maxReqsField.getInt(flo);
-                        int targetMaxReqs = Math.min(
-                                TURRIT_BOOST_MAX_REQUESTS_CAP,
-                                Math.max(1, TURRIT_BOOST_BUDGET_BYTES / chunkSize));
+                                boolean isPreload = isPreloadField != null && isPreloadField.getBoolean(flo);
+                                boolean isStream = isStreamField != null && isStreamField.getBoolean(flo);
+                                boolean useBudget = useBudgetField != null && useBudgetField.getBoolean(flo);
+                                int preloadPfx = preloadPrefixField != null ? preloadPrefixField.getInt(flo) : 0;
+                                long totalBytes = totalBytesField != null ? totalBytesField.getLong(flo) : -1L;
 
-                        boolean changed = false;
-                        int newConns = curConns;
-                        int newMaxReqs = curMaxReqs;
-                        if (curConns < targetConnections) {
-                            connsField.setInt(flo, targetConnections);
-                            newConns = targetConnections;
-                            changed = true;
-                        }
-                        if (curMaxReqs < targetMaxReqs) {
-                            maxReqsField.setInt(flo, targetMaxReqs);
-                            newMaxReqs = targetMaxReqs;
-                            changed = true;
-                        }
-                        if (changed) {
-                            long now = SystemClock.elapsedRealtime();
-                            long prev = LAST_BUDGET_LOG_MS.get();
-                            if (now - prev >= 3000L && LAST_BUDGET_LOG_MS.compareAndSet(prev, now)) {
-                                XposedBridge.log(TAG + " turrit download budget lifted in " + pkg
-                                        + " (level=" + level
-                                        + ", chunk=" + (chunkSize / 1024) + "K"
-                                        + ", conns=" + curConns + "->" + newConns
-                                        + ", maxReq=" + curMaxReqs + "->" + newMaxReqs + ")");
+                                int chunkSize = chunkSizeField.getInt(flo);
+                                int curConns = connsField.getInt(flo);
+                                int curMaxReqs = maxReqsField.getInt(flo);
+                                int newConns = curConns;
+                                int newMaxReqs = curMaxReqs;
+
+                                if (level > 1 && chunkSize > 0 && !isPreload) {
+                                    int targetMaxReqs = Math.min(
+                                            TURRIT_BOOST_MAX_REQUESTS_CAP,
+                                            Math.max(1, TURRIT_BOOST_BUDGET_BYTES / chunkSize));
+                                    if (curConns < targetConnections) {
+                                        connsField.setInt(flo, targetConnections);
+                                        newConns = targetConnections;
+                                    }
+                                    if (curMaxReqs < targetMaxReqs) {
+                                        maxReqsField.setInt(flo, targetMaxReqs);
+                                        newMaxReqs = targetMaxReqs;
+                                    }
+                                }
+
+                                long now = SystemClock.elapsedRealtime();
+                                long prev = LAST_BUDGET_LOG_MS.get();
+                                if (now - prev >= 2000L && LAST_BUDGET_LOG_MS.compareAndSet(prev, now)) {
+                                    boolean ks = readKillswitch(mcGetInstance, killswitchField, account);
+                                    boolean isPrem = readIsPremium(ucGetInstance, ucIsPremium, account);
+                                    XposedBridge.log(TAG + " flo in " + pkg
+                                            + " level=" + level
+                                            + " isPrem=" + isPrem
+                                            + " ks=" + ks
+                                            + " useBudget=" + useBudget
+                                            + " stream=" + isStream
+                                            + " preload=" + isPreload
+                                            + " pfx=" + preloadPfx
+                                            + " total=" + (totalBytes >= 0 ? (totalBytes / 1024) + "K" : "?")
+                                            + " chunk=" + (chunkSize / 1024) + "K"
+                                            + " conns=" + curConns + "->" + newConns
+                                            + " maxReq=" + curMaxReqs + "->" + newMaxReqs);
+                                }
+                            } catch (Throwable t) {
+                                if (BUDGET_ERROR_LOGGED.compareAndSet(false, true)) {
+                                    XposedBridge.log(TAG + " turrit download hook error: "
+                                            + t.getMessage());
+                                }
                             }
-                        }
-                    } catch (Throwable t) {
-                        if (BUDGET_ERROR_LOGGED.compareAndSet(false, true)) {
-                            XposedBridge.log(TAG + " turrit download budget hook error: "
-                                    + t.getMessage());
                         }
                     }
-                }
-            });
-            XposedBridge.log(TAG + " hooked Turrit FileLoadOperation.updateDownloadByteBudget in "
-                    + pkg + " (targetConns=" + targetConnections + ")");
+            );
+            XposedBridge.log(TAG + " hooked Turrit FileLoadOperation.startDownloadRequest in "
+                    + pkg + " (count=" + hooked.size() + ", targetConns=" + targetConnections + ")");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " turrit download budget hook skipped: " + t.getMessage());
+            XposedBridge.log(TAG + " turrit download hook skipped: " + t.getMessage());
+        }
+    }
+
+    private static Field findAccessibleField(Class<?> cls, String name) {
+        try {
+            Field f = XposedHelpers.findFieldIfExists(cls, name);
+            if (f != null) {
+                f.setAccessible(true);
+            }
+            return f;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -657,6 +676,30 @@ public final class MainHook implements IXposedHookLoadPackage {
             return premiumLevelField.getInt(mc);
         } catch (Throwable ignored) {
             return 0;
+        }
+    }
+
+    private static boolean readKillswitch(Method mcGetInstance, Field ksField, int account) {
+        if (ksField == null) {
+            return false;
+        }
+        try {
+            Object mc = mcGetInstance.invoke(null, account);
+            return mc != null && ksField.getBoolean(mc);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean readIsPremium(Method ucGetInstance, Method ucIsPremium, int account) {
+        if (ucGetInstance == null || ucIsPremium == null) {
+            return false;
+        }
+        try {
+            Object uc = ucGetInstance.invoke(null, account);
+            return uc != null && Boolean.TRUE.equals(ucIsPremium.invoke(uc));
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 }
