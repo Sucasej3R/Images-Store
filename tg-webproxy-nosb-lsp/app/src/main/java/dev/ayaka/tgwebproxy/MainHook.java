@@ -14,12 +14,15 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -48,6 +51,10 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static final Set<String> HOOKED_PACKAGES = ConcurrentHashMap.newKeySet();
     private static final Map<WebView, Long> BRIDGE_START_MS =
             Collections.synchronizedMap(new WeakHashMap<>());
+    private static final AtomicLong LAST_BUDGET_LOG_MS = new AtomicLong(0L);
+    private static final AtomicBoolean BUDGET_ERROR_LOGGED = new AtomicBoolean(false);
+    private static final int TURRIT_BOOST_BUDGET_BYTES = 16 * 1024 * 1024;
+    private static final int TURRIT_BOOST_MAX_REQUESTS_CAP = 256;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -69,6 +76,7 @@ public final class MainHook implements IXposedHookLoadPackage {
         hookWebViewSettings();
         hookWebViewLoadUrl(pkg);
         hookWebViewClient(pkg);
+        hookTurritDownloadBudget(pkg, lpparam.classLoader);
     }
 
     /**
@@ -476,5 +484,179 @@ public final class MainHook implements IXposedHookLoadPackage {
             return "ws";
         }
         return "other";
+    }
+
+    /**
+     * Layer 6 (Turrit compatibility fix, update-resilient):
+     * Turrit's FileLoadOperation.updateParams() honors MessagesController.downloadPremiumLevel (>1)
+     * for 3x/real-speed mode (512 KiB chunks, 8 requests), but upstream-merged
+     * FileLoadOperation.updateDownloadByteBudget() immediately overwrites downloadConnectionsCount=2
+     * and byteBudget=2 MiB whenever UserConfig.isPremium() is false, capping cross-ocean throughput
+     * at ~2 MB/s and making 3x identical to 1x.
+     *
+     * Update safety guarantees:
+     * - Uses only unobfuscated upstream Telegram class/field/method names with *IfExists checks.
+     * - Automatically skips on official Telegram (no downloadPremiumLevel field) or if a future
+     *   Turrit release removes/renames updateDownloadByteBudget.
+     * - Monotonic lift only (never lowers values), so if Turrit fixes this bug itself or the
+     *   account is Premium, this hook naturally becomes a no-op.
+     */
+    private static void hookTurritDownloadBudget(final String pkg, ClassLoader classLoader) {
+        try {
+            Class<?> floCls = XposedHelpers.findClassIfExists(
+                    "org.telegram.messenger.FileLoadOperation", classLoader);
+            Class<?> mcCls = XposedHelpers.findClassIfExists(
+                    "org.telegram.messenger.MessagesController", classLoader);
+            if (floCls == null || mcCls == null) {
+                return;
+            }
+
+            final Field premiumLevelField =
+                    XposedHelpers.findFieldIfExists(mcCls, "downloadPremiumLevel");
+            if (premiumLevelField == null) {
+                return;
+            }
+            premiumLevelField.setAccessible(true);
+
+            final Method mcGetInstance =
+                    XposedHelpers.findMethodExactIfExists(mcCls, "getInstance", int.class);
+            final Method updateBudgetMethod =
+                    XposedHelpers.findMethodExactIfExists(floCls, "updateDownloadByteBudget");
+            final Field useBudgetField =
+                    XposedHelpers.findFieldIfExists(floCls, "useDownloadByteBudget");
+            final Field accountField =
+                    XposedHelpers.findFieldIfExists(floCls, "currentAccount");
+            final Field chunkSizeField =
+                    XposedHelpers.findFieldIfExists(floCls, "currentDownloadChunkSize");
+            final Field connsField =
+                    XposedHelpers.findFieldIfExists(floCls, "downloadConnectionsCount");
+            final Field maxReqsField =
+                    XposedHelpers.findFieldIfExists(floCls, "currentMaxDownloadRequests");
+
+            if (mcGetInstance == null || updateBudgetMethod == null
+                    || useBudgetField == null || accountField == null
+                    || chunkSizeField == null || connsField == null || maxReqsField == null) {
+                XposedBridge.log(TAG + " turrit download budget hook skipped in " + pkg
+                        + " (layout changed)");
+                return;
+            }
+            useBudgetField.setAccessible(true);
+            accountField.setAccessible(true);
+            chunkSizeField.setAccessible(true);
+            connsField.setAccessible(true);
+            maxReqsField.setAccessible(true);
+
+            Field selectedAccTmp = null;
+            try {
+                Class<?> ucCls = XposedHelpers.findClassIfExists(
+                        "org.telegram.messenger.UserConfig", classLoader);
+                if (ucCls != null) {
+                    selectedAccTmp = XposedHelpers.findFieldIfExists(ucCls, "selectedAccount");
+                    if (selectedAccTmp != null) {
+                        selectedAccTmp.setAccessible(true);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            final Field selectedAccountField = selectedAccTmp;
+
+            int nativeMaxConns = 8;
+            try {
+                Class<?> cmCls = XposedHelpers.findClassIfExists(
+                        "org.telegram.tgnet.ConnectionsManager", classLoader);
+                if (cmCls != null) {
+                    Field f = XposedHelpers.findFieldIfExists(cmCls, "DownloadConnectionsCount");
+                    if (f != null) {
+                        f.setAccessible(true);
+                        int v = f.getInt(null);
+                        if (v >= 2 && v <= 16) {
+                            nativeMaxConns = Math.min(v, 8);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            final int targetConnections = nativeMaxConns;
+
+            XposedBridge.hookMethod(updateBudgetMethod, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object flo = param.thisObject;
+                        if (flo == null || !useBudgetField.getBoolean(flo)) {
+                            return;
+                        }
+                        int account = accountField.getInt(flo);
+                        int level = readDownloadLevel(mcGetInstance, premiumLevelField, account);
+                        if (level <= 1 && selectedAccountField != null) {
+                            int sel = selectedAccountField.getInt(null);
+                            if (sel != account) {
+                                level = Math.max(level,
+                                        readDownloadLevel(mcGetInstance, premiumLevelField, sel));
+                            }
+                        }
+                        if (level <= 1) {
+                            return;
+                        }
+
+                        int chunkSize = chunkSizeField.getInt(flo);
+                        if (chunkSize <= 0) {
+                            return;
+                        }
+                        int curConns = connsField.getInt(flo);
+                        int curMaxReqs = maxReqsField.getInt(flo);
+                        int targetMaxReqs = Math.min(
+                                TURRIT_BOOST_MAX_REQUESTS_CAP,
+                                Math.max(1, TURRIT_BOOST_BUDGET_BYTES / chunkSize));
+
+                        boolean changed = false;
+                        int newConns = curConns;
+                        int newMaxReqs = curMaxReqs;
+                        if (curConns < targetConnections) {
+                            connsField.setInt(flo, targetConnections);
+                            newConns = targetConnections;
+                            changed = true;
+                        }
+                        if (curMaxReqs < targetMaxReqs) {
+                            maxReqsField.setInt(flo, targetMaxReqs);
+                            newMaxReqs = targetMaxReqs;
+                            changed = true;
+                        }
+                        if (changed) {
+                            long now = SystemClock.elapsedRealtime();
+                            long prev = LAST_BUDGET_LOG_MS.get();
+                            if (now - prev >= 3000L && LAST_BUDGET_LOG_MS.compareAndSet(prev, now)) {
+                                XposedBridge.log(TAG + " turrit download budget lifted in " + pkg
+                                        + " (level=" + level
+                                        + ", chunk=" + (chunkSize / 1024) + "K"
+                                        + ", conns=" + curConns + "->" + newConns
+                                        + ", maxReq=" + curMaxReqs + "->" + newMaxReqs + ")");
+                            }
+                        }
+                    } catch (Throwable t) {
+                        if (BUDGET_ERROR_LOGGED.compareAndSet(false, true)) {
+                            XposedBridge.log(TAG + " turrit download budget hook error: "
+                                    + t.getMessage());
+                        }
+                    }
+                }
+            });
+            XposedBridge.log(TAG + " hooked Turrit FileLoadOperation.updateDownloadByteBudget in "
+                    + pkg + " (targetConns=" + targetConnections + ")");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " turrit download budget hook skipped: " + t.getMessage());
+        }
+    }
+
+    private static int readDownloadLevel(Method mcGetInstance, Field premiumLevelField, int account) {
+        try {
+            Object mc = mcGetInstance.invoke(null, account);
+            if (mc == null) {
+                return 0;
+            }
+            return premiumLevelField.getInt(mc);
+        } catch (Throwable ignored) {
+            return 0;
+        }
     }
 }
